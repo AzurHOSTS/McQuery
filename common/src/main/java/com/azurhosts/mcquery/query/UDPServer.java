@@ -27,6 +27,9 @@ import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.zip.GZIPOutputStream;
 
 /**
@@ -40,6 +43,8 @@ import java.util.zip.GZIPOutputStream;
  **/
 
 public class UDPServer implements Runnable {
+
+    private static final int MAX_SLOT_INDEX = 40;
 
     private final DatagramSocket socket;
     private volatile boolean running = true;
@@ -455,54 +460,83 @@ public class UDPServer implements Runnable {
                     return "{\"error\":\"invalid_amount\"}";
                 }
 
-                CompletableFuture<String> future = new CompletableFuture<>();
-                runOnMainThread(() -> {
-                    try {
-                        Player player = Bukkit.getPlayerExact(playerName);
-                        if (player == null) {
-                            future.complete("player_not_found");
-                            return;
-                        }
-                        if (slotIndex < 0 || slotIndex > 40) {
-                            future.complete("invalid_slot");
-                            return;
-                        }
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    if (slotIndex < 0 || slotIndex > MAX_SLOT_INDEX) return "invalid_slot";
 
-                        ItemStack currentItem = player.getInventory().getItem(slotIndex);
-                        if (currentItem != null && currentItem.getType() != Material.AIR && !overrideItem) {
-                            future.complete("slot_not_empty");
-                            return;
-                        }
-
-                        player.getInventory().setItem(slotIndex, new ItemStack(material, amount));
-                        future.complete("ok");
-                    } catch (Exception e) {
-                        LogsManager.Logger.error("[McQuery] SET_INVENTORY_ITEM exception: " + e.getMessage());
-                        future.complete("error");
+                    ItemStack currentItem = player.getInventory().getItem(slotIndex);
+                    if (currentItem != null && currentItem.getType() != Material.AIR && !overrideItem) {
+                        return "slot_not_empty";
                     }
+
+                    player.getInventory().setItem(slotIndex, new ItemStack(material, amount));
+                    return "ok";
                 });
 
-                try {
-                    String result = future.get(3, TimeUnit.SECONDS);
-                    JsonObject res = new JsonObject();
-                    res.addProperty("success", result.equals("ok"));
-                    res.addProperty("player", playerName);
-                    res.addProperty("slot", slotIndex);
-                    res.addProperty("item", material.name());
-                    res.addProperty("amount", amount);
-                    res.addProperty("override_item", overrideItem);
-                    if (!result.equals("ok")) res.addProperty("error", result);
-                    return new Gson().toJson(res);
-                } catch (Exception e) {
-                    LogsManager.Logger.error("[McQuery] SET_INVENTORY_ITEM timeout: " + e.getMessage());
-                    return "{\"error\":\"timeout\"}";
-                }
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("slot", slotIndex);
+                response.addProperty("item", material.name());
+                response.addProperty("amount", amount);
+                response.addProperty("override_item", overrideItem);
+                return inventoryResponse(result, response);
             }
 
             default -> {
                 return "{\"error\":\"unknown_instruction\"}";
             }
         }
+    }
+
+    private String runOnPlayer(String instruction, String playerName, Function<Player, String> action) {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        AtomicBoolean claimed = new AtomicBoolean();
+
+        runOnMainThread(() -> {
+            Player player = Bukkit.getPlayerExact(playerName);
+            if (player == null) {
+                future.complete("player_not_found");
+                return;
+            }
+
+            Runnable task = () -> {
+                if (!claimed.compareAndSet(false, true)) return;
+                try {
+                    future.complete(action.apply(player));
+                } catch (Exception e) {
+                    LogsManager.Logger.error("[McQuery] " + instruction + " exception: " + e.getMessage());
+                    future.complete("error");
+                }
+            };
+
+            if (!LogsManager.isFolia()) {
+                task.run();
+            } else if (player.getScheduler().run(Bootstrap.getInstance(), t -> task.run(),
+                    () -> future.complete("player_not_found")) == null) {
+                future.complete("player_not_found");
+            }
+        });
+
+        try {
+            try {
+                return future.get(3, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                if (claimed.compareAndSet(false, true)) {
+                    LogsManager.Logger.error("[McQuery] " + instruction + " timeout");
+                    return "timeout";
+                }
+                return future.get(3, TimeUnit.SECONDS);
+            }
+        } catch (Exception e) {
+            LogsManager.Logger.error("[McQuery] " + instruction + " erreur: " + e.getMessage());
+            return "error";
+        }
+    }
+
+    private String inventoryResponse(String result, JsonObject response) {
+        if (result.equals("timeout")) return "{\"error\":\"timeout\"}";
+        response.addProperty("success", result.equals("ok"));
+        if (!result.equals("ok")) response.addProperty("error", result);
+        return new Gson().toJson(response);
     }
 
     private JsonObject serializeItem(@Nullable ItemStack item) {
