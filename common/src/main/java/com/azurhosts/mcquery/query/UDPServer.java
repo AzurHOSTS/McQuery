@@ -4,6 +4,7 @@ import com.azurhosts.mcquery.Bootstrap;
 import com.azurhosts.mcquery.logs.LogsManager;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
@@ -19,6 +20,7 @@ import org.bukkit.scoreboard.Team;
 
 import javax.annotation.Nullable;
 import java.io.ByteArrayOutputStream;
+import java.math.BigDecimal;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -445,12 +447,15 @@ public class UDPServer implements Runnable {
                     return "{\"error\":\"missing_parameters\"}";
                 }
 
-                String playerName = payload.get("player").getAsString();
-                int slotIndex = payload.get("slot_index").getAsInt();
-                String materialName = payload.get("item").getAsString();
-                int amount = payload.get("amount").getAsInt();
-                boolean overrideItem = payload.has("override_item")
-                        && payload.get("override_item").getAsBoolean();
+                String playerName = readString(payload, "player");
+                Integer slotIndex = readInt(payload, "slot_index");
+                String materialName = readString(payload, "item");
+                Integer amount = readInt(payload, "amount");
+                Boolean overrideItem = readBoolean(payload, "override_item", false);
+                if (playerName == null || slotIndex == null || materialName == null
+                        || amount == null || overrideItem == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
 
                 Material material = Material.matchMaterial(materialName);
                 if (material == null || !material.isItem() || material == Material.AIR) {
@@ -537,6 +542,35 @@ public class UDPServer implements Runnable {
         response.addProperty("success", result.equals("ok"));
         if (!result.equals("ok")) response.addProperty("error", result);
         return new Gson().toJson(response);
+    }
+
+    @Nullable
+    private String readString(JsonObject payload, String key) {
+        JsonElement element = payload.get(key);
+        if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) return null;
+        return element.getAsString();
+    }
+
+    @Nullable
+    private Integer readInt(JsonObject payload, String key) {
+        JsonElement element = payload.get(key);
+        if (element == null || !element.isJsonPrimitive()) return null;
+        try {
+            return new BigDecimal(element.getAsString()).intValueExact();
+        } catch (NumberFormatException | ArithmeticException e) {
+            return null;
+        }
+    }
+
+    @Nullable
+    private Boolean readBoolean(JsonObject payload, String key, boolean defaultValue) {
+        if (!payload.has(key)) return defaultValue;
+        JsonElement element = payload.get(key);
+        if (!element.isJsonPrimitive()) return null;
+        String value = element.getAsString();
+        if (value.equalsIgnoreCase("true")) return true;
+        if (value.equalsIgnoreCase("false")) return false;
+        return null;
     }
 
     private JsonObject serializeItem(@Nullable ItemStack item) {
