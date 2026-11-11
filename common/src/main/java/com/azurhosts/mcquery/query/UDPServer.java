@@ -486,6 +486,30 @@ public class UDPServer implements Runnable {
                 return inventoryResponse(result, response);
             }
 
+            case "CLEAR_INVENTORY_SLOT" -> {
+                if (!payload.has("player") || !payload.has("slot_index")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                Integer slotIndex = readInt(payload, "slot_index");
+                if (playerName == null || slotIndex == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    if (slotIndex < 0 || slotIndex > MAX_SLOT_INDEX) return "invalid_slot";
+
+                    player.getInventory().setItem(slotIndex, null);
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("slot", slotIndex);
+                return inventoryResponse(result, response);
+            }
+
             default -> {
                 return "{\"error\":\"unknown_instruction\"}";
             }
