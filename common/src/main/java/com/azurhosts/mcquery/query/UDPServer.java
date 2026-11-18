@@ -510,6 +510,56 @@ public class UDPServer implements Runnable {
                 return inventoryResponse(result, response);
             }
 
+            case "ADD_INVENTORY_ITEM" -> {
+                if (!payload.has("player") || !payload.has("item") || !payload.has("amount")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                String materialName = readString(payload, "item");
+                Integer amount = readInt(payload, "amount");
+                if (playerName == null || materialName == null || amount == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+
+                Material material = Material.matchMaterial(materialName);
+                if (material == null || !material.isItem() || material == Material.AIR) {
+                    return "{\"error\":\"invalid_item\"}";
+                }
+                if (amount < 1) {
+                    return "{\"error\":\"invalid_amount\"}";
+                }
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    ItemStack item = new ItemStack(material, 1);
+                    int availableSpace = 0;
+                    for (ItemStack current : player.getInventory().getStorageContents()) {
+                        if (current == null || current.getType() == Material.AIR) {
+                            availableSpace += material.getMaxStackSize();
+                        } else if (current.isSimilar(item)) {
+                            availableSpace += Math.max(0, current.getMaxStackSize() - current.getAmount());
+                        }
+                        if (availableSpace >= amount) break;
+                    }
+
+                    if (availableSpace < amount) return "not_enough_space";
+
+                    int remaining = amount;
+                    while (remaining > 0) {
+                        int stackAmount = Math.min(remaining, material.getMaxStackSize());
+                        player.getInventory().addItem(new ItemStack(material, stackAmount));
+                        remaining -= stackAmount;
+                    }
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("item", material.name());
+                response.addProperty("amount", amount);
+                return inventoryResponse(result, response);
+            }
+
             default -> {
                 return "{\"error\":\"unknown_instruction\"}";
             }
