@@ -32,6 +32,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.zip.GZIPOutputStream;
 
 /**
@@ -557,6 +558,67 @@ public class UDPServer implements Runnable {
                 response.addProperty("player", playerName);
                 response.addProperty("item", material.name());
                 response.addProperty("amount", amount);
+                return inventoryResponse(result, response);
+            }
+
+            case "REMOVE_INVENTORY_ITEM" -> {
+                if (!payload.has("player") || !payload.has("item") || !payload.has("amount")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                String materialName = readString(payload, "item");
+                Integer amount = readInt(payload, "amount");
+                Boolean includeCustom = readBoolean(payload, "include_custom_items", false);
+                if (playerName == null || materialName == null || amount == null || includeCustom == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+
+                Material material = Material.matchMaterial(materialName);
+                if (material == null || !material.isItem() || material == Material.AIR) {
+                    return "{\"error\":\"invalid_item\"}";
+                }
+                if (amount < 1) {
+                    return "{\"error\":\"invalid_amount\"}";
+                }
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    ItemStack plainItem = new ItemStack(material, 1);
+                    Predicate<ItemStack> matches = item -> item != null && item.getType() == material
+                            && (includeCustom || item.isSimilar(plainItem));
+
+                    ItemStack[] contents = player.getInventory().getStorageContents();
+                    int availableAmount = Arrays.stream(contents)
+                            .filter(matches)
+                            .mapToInt(ItemStack::getAmount)
+                            .sum();
+
+                    if (availableAmount < amount) return "not_enough_items";
+
+                    int remaining = amount;
+                    for (int slot = 0; slot < contents.length && remaining > 0; slot++) {
+                        ItemStack current = contents[slot];
+                        if (!matches.test(current)) continue;
+
+                        int removed = Math.min(remaining, current.getAmount());
+                        int newAmount = current.getAmount() - removed;
+                        if (newAmount == 0) {
+                            player.getInventory().setItem(slot, null);
+                        } else {
+                            ItemStack updatedItem = current.clone();
+                            updatedItem.setAmount(newAmount);
+                            player.getInventory().setItem(slot, updatedItem);
+                        }
+                        remaining -= removed;
+                    }
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("item", material.name());
+                response.addProperty("amount", amount);
+                response.addProperty("include_custom_items", includeCustom);
                 return inventoryResponse(result, response);
             }
 
