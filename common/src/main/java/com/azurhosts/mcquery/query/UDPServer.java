@@ -4,6 +4,7 @@ import com.azurhosts.mcquery.Bootstrap;
 import com.azurhosts.mcquery.logs.LogsManager;
 import com.google.gson.Gson;
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
@@ -19,6 +20,7 @@ import org.bukkit.scoreboard.Team;
 
 import javax.annotation.Nullable;
 import java.io.ByteArrayOutputStream;
+import java.math.BigDecimal;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
@@ -27,6 +29,10 @@ import java.util.Arrays;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.zip.GZIPOutputStream;
 
 /**
@@ -40,6 +46,8 @@ import java.util.zip.GZIPOutputStream;
  **/
 
 public class UDPServer implements Runnable {
+
+    private static final int MAX_SLOT_INDEX = 40;
 
     private final DatagramSocket socket;
     private volatile boolean running = true;
@@ -133,10 +141,18 @@ public class UDPServer implements Runnable {
         }
     }
 
+    private void runOnEntityThread(Player player, Runnable task, Runnable retired) {
+        if (!LogsManager.isFolia()) {
+            task.run();
+        } else if (player.getScheduler().run(Bootstrap.getInstance(), t -> task.run(), retired) == null) {
+            retired.run();
+        }
+    }
+
     private String handleInstruction(String instruction, JsonObject payload) {
         switch (instruction) {
 
-            /* Players — liste légère */
+            /* Players */
             case "GET_PLAYERS" -> {
                 CompletableFuture<JsonObject> future = new CompletableFuture<>();
                 runOnMainThread(() -> {
@@ -192,128 +208,32 @@ public class UDPServer implements Runnable {
                 }
             }
 
-            /* Player — données complètes par UUID */
+            /* Player */
             case "GET_PLAYER_DATA" -> {
                 if (!payload.has("uuid")) return "{\"error\":\"missing_uuid\"}";
                 String uuidStr = payload.get("uuid").getAsString();
 
                 CompletableFuture<JsonObject> future = new CompletableFuture<>();
+                JsonObject notFound = new JsonObject();
+                notFound.addProperty("error", "player_not_found");
+
                 runOnMainThread(() -> {
                     try {
                         Player p = Bukkit.getPlayer(UUID.fromString(uuidStr));
                         if (p == null) {
-                            JsonObject err = new JsonObject();
-                            err.addProperty("error", "player_not_found");
-                            future.complete(err);
+                            future.complete(notFound);
                             return;
                         }
 
-                        JsonObject player = new JsonObject();
-                        player.addProperty("type", "GET_PLAYER_DATA");
-                        player.addProperty("timestamp", System.currentTimeMillis());
-                        player.addProperty("name", p.getName());
-                        player.addProperty("display_name", PlainTextComponentSerializer.plainText().serialize(p.displayName()));
-                        player.addProperty("uuid", p.getUniqueId().toString());
-                        player.addProperty("ip", p.getAddress() != null ? p.getAddress().getAddress().getHostAddress() : null);
-                        player.addProperty("ping", p.getPing());
-                        player.addProperty("locale", p.locale().toString());
-                        player.addProperty("client_brand", p.getClientBrandName());
-
-                        player.addProperty("gamemode", p.getGameMode().name());
-                        player.addProperty("is_op", p.isOp());
-                        player.addProperty("is_flying", p.isFlying());
-                        player.addProperty("allow_flight", p.getAllowFlight());
-                        player.addProperty("is_sneaking", p.isSneaking());
-                        player.addProperty("is_sprinting", p.isSprinting());
-                        player.addProperty("is_sleeping", p.isSleeping());
-                        player.addProperty("is_blocked", p.isSleepingIgnored());
-                        player.addProperty("is_dead", p.isDead());
-
-                        player.addProperty("health", p.getHealth());
-                        player.addProperty("max_health", p.getAttribute(Attribute.MAX_HEALTH).getValue());
-                        player.addProperty("absorption", p.getAbsorptionAmount());
-                        player.addProperty("food_level", p.getFoodLevel());
-                        player.addProperty("saturation", p.getSaturation());
-                        player.addProperty("exhaustion", p.getExhaustion());
-                        player.addProperty("air", p.getRemainingAir());
-                        player.addProperty("max_air", p.getMaximumAir());
-                        player.addProperty("fire_ticks", p.getFireTicks());
-                        player.addProperty("freeze_ticks", p.getFreezeTicks());
-                        player.addProperty("arrow_count", p.getArrowsInBody());
-                        player.addProperty("exp", p.getExp());
-                        player.addProperty("level", p.getLevel());
-                        player.addProperty("total_exp", p.getTotalExperience());
-
-                        Location loc = p.getLocation();
-                        JsonObject pos = new JsonObject();
-                        pos.addProperty("world", loc.getWorld().getName());
-                        pos.addProperty("x", loc.getX());
-                        pos.addProperty("y", loc.getY());
-                        pos.addProperty("z", loc.getZ());
-                        pos.addProperty("yaw", loc.getYaw());
-                        pos.addProperty("pitch", loc.getPitch());
-                        pos.addProperty("biome", loc.getBlock().getBiome().toString());
-                        pos.addProperty("light_level", loc.getBlock().getLightLevel());
-                        player.add("pos", pos);
-
-                        JsonObject inventory = new JsonObject();
-                        inventory.add("mainhand", serializeItem(p.getInventory().getItemInMainHand()));
-                        inventory.add("offhand", serializeItem(p.getInventory().getItemInOffHand()));
-
-                        JsonObject armor = new JsonObject();
-                        armor.add("helmet", serializeItem(p.getInventory().getHelmet()));
-                        armor.add("chestplate", serializeItem(p.getInventory().getChestplate()));
-                        armor.add("leggings", serializeItem(p.getInventory().getLeggings()));
-                        armor.add("boots", serializeItem(p.getInventory().getBoots()));
-                        inventory.add("armor", armor);
-
-                        JsonArray contents = new JsonArray();
-                        for (int i = 0; i < 36; i++) {
-                            JsonObject slot = serializeItem(p.getInventory().getItem(i));
-                            slot.addProperty("slot", i);
-                            contents.add(slot);
-                        }
-                        inventory.add("contents", contents);
-                        inventory.addProperty("held_slot", p.getInventory().getHeldItemSlot());
-                        player.add("inventory", inventory);
-
-                        JsonArray enderchest = new JsonArray();
-                        for (int i = 0; i < p.getEnderChest().getSize(); i++) {
-                            JsonObject slot = serializeItem(p.getEnderChest().getItem(i));
-                            slot.addProperty("slot", i);
-                            enderchest.add(slot);
-                        }
-                        player.add("enderchest", enderchest);
-
-                        JsonArray effects = new JsonArray();
-                        for (PotionEffect effect : p.getActivePotionEffects()) {
-                            JsonObject e = new JsonObject();
-                            e.addProperty("type", effect.getType().getKey().getKey());
-                            e.addProperty("amplifier", effect.getAmplifier());
-                            e.addProperty("duration_ticks", effect.getDuration());
-                            e.addProperty("ambient", effect.isAmbient());
-                            e.addProperty("particles", effect.hasParticles());
-                            effects.add(e);
-                        }
-                        player.add("potion_effects", effects);
-
-                        JsonObject session = new JsonObject();
-                        session.addProperty("first_played", p.getFirstPlayed());
-                        session.addProperty("last_played", p.getLastLogin());
-                        session.addProperty("play_time_ticks", p.getStatistic(Statistic.PLAY_ONE_MINUTE));
-                        session.addProperty("deaths", p.getStatistic(Statistic.DEATHS));
-                        session.addProperty("player_kills", p.getStatistic(Statistic.PLAYER_KILLS));
-                        session.addProperty("mob_kills", p.getStatistic(Statistic.MOB_KILLS));
-                        session.addProperty("damage_dealt", p.getStatistic(Statistic.DAMAGE_DEALT));
-                        session.addProperty("damage_taken", p.getStatistic(Statistic.DAMAGE_TAKEN));
-                        session.addProperty("walked_cm", p.getStatistic(Statistic.WALK_ONE_CM));
-                        player.add("stats", session);
-
-                        if (p.getScoreboard().getEntryTeam(p.getName()) != null) {
-                            player.addProperty("team", p.getScoreboard().getEntryTeam(p.getName()).getName());
-                        }
-
-                        future.complete(player);
+                        runOnEntityThread(p, () -> {
+                            try {
+                                future.complete(serializePlayerData(p));
+                            } catch (Exception e) {
+                                LogsManager.Logger.error("[McQuery] GET_PLAYER_DATA — exception: " + e.getMessage());
+                                e.printStackTrace();
+                                future.completeExceptionally(e);
+                            }
+                        }, () -> future.complete(notFound));
                     } catch (Exception e) {
                         LogsManager.Logger.error("[McQuery] GET_PLAYER_DATA — exception: " + e.getMessage());
                         e.printStackTrace();
@@ -434,10 +354,375 @@ public class UDPServer implements Runnable {
                 }
             }
 
+            case "SET_INVENTORY_ITEM" -> {
+                if (!payload.has("player") || !payload.has("slot_index")
+                        || !payload.has("item") || !payload.has("amount")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                Integer slotIndex = readInt(payload, "slot_index");
+                String materialName = readString(payload, "item");
+                Integer amount = readInt(payload, "amount");
+                Boolean overrideItem = readBoolean(payload, "override_item", false);
+                if (playerName == null || slotIndex == null || materialName == null
+                        || amount == null || overrideItem == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+
+                Material material = Material.matchMaterial(materialName);
+                if (material == null || !material.isItem() || material == Material.AIR) {
+                    return "{\"error\":\"invalid_item\"}";
+                }
+                if (amount < 1 || amount > material.getMaxStackSize()) {
+                    return "{\"error\":\"invalid_amount\"}";
+                }
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    if (slotIndex < 0 || slotIndex > MAX_SLOT_INDEX) return "invalid_slot";
+
+                    ItemStack currentItem = player.getInventory().getItem(slotIndex);
+                    if (currentItem != null && currentItem.getType() != Material.AIR && !overrideItem) {
+                        return "slot_not_empty";
+                    }
+
+                    player.getInventory().setItem(slotIndex, new ItemStack(material, amount));
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("slot", slotIndex);
+                response.addProperty("item", material.name());
+                response.addProperty("amount", amount);
+                response.addProperty("override_item", overrideItem);
+                return inventoryResponse(result, response);
+            }
+
+            case "CLEAR_INVENTORY_SLOT" -> {
+                if (!payload.has("player") || !payload.has("slot_index")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                Integer slotIndex = readInt(payload, "slot_index");
+                if (playerName == null || slotIndex == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    if (slotIndex < 0 || slotIndex > MAX_SLOT_INDEX) return "invalid_slot";
+
+                    player.getInventory().setItem(slotIndex, null);
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("slot", slotIndex);
+                return inventoryResponse(result, response);
+            }
+
+            case "ADD_INVENTORY_ITEM" -> {
+                if (!payload.has("player") || !payload.has("item") || !payload.has("amount")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                String materialName = readString(payload, "item");
+                Integer amount = readInt(payload, "amount");
+                if (playerName == null || materialName == null || amount == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+
+                Material material = Material.matchMaterial(materialName);
+                if (material == null || !material.isItem() || material == Material.AIR) {
+                    return "{\"error\":\"invalid_item\"}";
+                }
+                if (amount < 1) {
+                    return "{\"error\":\"invalid_amount\"}";
+                }
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    ItemStack item = new ItemStack(material, 1);
+                    int availableSpace = 0;
+                    for (ItemStack current : player.getInventory().getStorageContents()) {
+                        if (current == null || current.getType() == Material.AIR) {
+                            availableSpace += material.getMaxStackSize();
+                        } else if (current.isSimilar(item)) {
+                            availableSpace += Math.max(0, current.getMaxStackSize() - current.getAmount());
+                        }
+                        if (availableSpace >= amount) break;
+                    }
+
+                    if (availableSpace < amount) return "not_enough_space";
+
+                    int remaining = amount;
+                    while (remaining > 0) {
+                        int stackAmount = Math.min(remaining, material.getMaxStackSize());
+                        player.getInventory().addItem(new ItemStack(material, stackAmount));
+                        remaining -= stackAmount;
+                    }
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("item", material.name());
+                response.addProperty("amount", amount);
+                return inventoryResponse(result, response);
+            }
+
+            case "REMOVE_INVENTORY_ITEM" -> {
+                if (!payload.has("player") || !payload.has("item") || !payload.has("amount")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                String materialName = readString(payload, "item");
+                Integer amount = readInt(payload, "amount");
+                Boolean includeCustom = readBoolean(payload, "include_custom_items", false);
+                if (playerName == null || materialName == null || amount == null || includeCustom == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+
+                Material material = Material.matchMaterial(materialName);
+                if (material == null || !material.isItem() || material == Material.AIR) {
+                    return "{\"error\":\"invalid_item\"}";
+                }
+                if (amount < 1) {
+                    return "{\"error\":\"invalid_amount\"}";
+                }
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    ItemStack plainItem = new ItemStack(material, 1);
+                    Predicate<ItemStack> matches = item -> item != null && item.getType() == material
+                            && (includeCustom || item.isSimilar(plainItem));
+
+                    ItemStack[] contents = player.getInventory().getStorageContents();
+                    int availableAmount = Arrays.stream(contents)
+                            .filter(matches)
+                            .mapToInt(ItemStack::getAmount)
+                            .sum();
+
+                    if (availableAmount < amount) return "not_enough_items";
+
+                    int remaining = amount;
+                    for (int slot = 0; slot < contents.length && remaining > 0; slot++) {
+                        ItemStack current = contents[slot];
+                        if (!matches.test(current)) continue;
+
+                        int removed = Math.min(remaining, current.getAmount());
+                        int newAmount = current.getAmount() - removed;
+                        if (newAmount == 0) {
+                            player.getInventory().setItem(slot, null);
+                        } else {
+                            ItemStack updatedItem = current.clone();
+                            updatedItem.setAmount(newAmount);
+                            player.getInventory().setItem(slot, updatedItem);
+                        }
+                        remaining -= removed;
+                    }
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("item", material.name());
+                response.addProperty("amount", amount);
+                response.addProperty("include_custom_items", includeCustom);
+                return inventoryResponse(result, response);
+            }
+
             default -> {
                 return "{\"error\":\"unknown_instruction\"}";
             }
         }
+    }
+
+    private String runOnPlayer(String instruction, String playerName, Function<Player, String> action) {
+        CompletableFuture<String> future = new CompletableFuture<>();
+        AtomicBoolean claimed = new AtomicBoolean();
+
+        runOnMainThread(() -> {
+            Player player = Bukkit.getPlayerExact(playerName);
+            if (player == null) {
+                future.complete("player_not_found");
+                return;
+            }
+
+            Runnable task = () -> {
+                if (!claimed.compareAndSet(false, true)) return;
+                try {
+                    future.complete(action.apply(player));
+                } catch (Exception e) {
+                    LogsManager.Logger.error("[McQuery] " + instruction + " exception: " + e.getMessage());
+                    future.complete("error");
+                }
+            };
+
+            runOnEntityThread(player, task, () -> future.complete("player_not_found"));
+        });
+
+        try {
+            try {
+                return future.get(3, TimeUnit.SECONDS);
+            } catch (TimeoutException e) {
+                if (claimed.compareAndSet(false, true)) {
+                    LogsManager.Logger.error("[McQuery] " + instruction + " timeout");
+                    return "timeout";
+                }
+                return future.get(3, TimeUnit.SECONDS);
+            }
+        } catch (Exception e) {
+            LogsManager.Logger.error("[McQuery] " + instruction + " erreur: " + e.getMessage());
+            return "error";
+        }
+    }
+
+    private String inventoryResponse(String result, JsonObject response) {
+        if (result.equals("timeout")) return "{\"error\":\"timeout\"}";
+        response.addProperty("success", result.equals("ok"));
+        if (!result.equals("ok")) response.addProperty("error", result);
+        return new Gson().toJson(response);
+    }
+
+    @Nullable
+    private String readString(JsonObject payload, String key) {
+        JsonElement element = payload.get(key);
+        if (element == null || !element.isJsonPrimitive() || !element.getAsJsonPrimitive().isString()) return null;
+        return element.getAsString();
+    }
+
+    @Nullable
+    private Integer readInt(JsonObject payload, String key) {
+        JsonElement element = payload.get(key);
+        if (element == null || !element.isJsonPrimitive()) return null;
+        try {
+            return new BigDecimal(element.getAsString()).intValueExact();
+        } catch (NumberFormatException | ArithmeticException e) {
+            return null;
+        }
+    }
+
+    @Nullable
+    private Boolean readBoolean(JsonObject payload, String key, boolean defaultValue) {
+        if (!payload.has(key)) return defaultValue;
+        JsonElement element = payload.get(key);
+        if (!element.isJsonPrimitive()) return null;
+        String value = element.getAsString();
+        if (value.equalsIgnoreCase("true")) return true;
+        if (value.equalsIgnoreCase("false")) return false;
+        return null;
+    }
+
+    private JsonObject serializePlayerData(Player p) {
+        JsonObject player = new JsonObject();
+        player.addProperty("type", "GET_PLAYER_DATA");
+        player.addProperty("timestamp", System.currentTimeMillis());
+        player.addProperty("name", p.getName());
+        player.addProperty("display_name", PlainTextComponentSerializer.plainText().serialize(p.displayName()));
+        player.addProperty("uuid", p.getUniqueId().toString());
+        player.addProperty("ip", p.getAddress() != null ? p.getAddress().getAddress().getHostAddress() : null);
+        player.addProperty("ping", p.getPing());
+        player.addProperty("locale", p.locale().toString());
+        player.addProperty("client_brand", p.getClientBrandName());
+
+        player.addProperty("gamemode", p.getGameMode().name());
+        player.addProperty("is_op", p.isOp());
+        player.addProperty("is_flying", p.isFlying());
+        player.addProperty("allow_flight", p.getAllowFlight());
+        player.addProperty("is_sneaking", p.isSneaking());
+        player.addProperty("is_sprinting", p.isSprinting());
+        player.addProperty("is_sleeping", p.isSleeping());
+        player.addProperty("is_blocked", p.isSleepingIgnored());
+        player.addProperty("is_dead", p.isDead());
+
+        player.addProperty("health", p.getHealth());
+        player.addProperty("max_health", p.getAttribute(Attribute.MAX_HEALTH).getValue());
+        player.addProperty("absorption", p.getAbsorptionAmount());
+        player.addProperty("food_level", p.getFoodLevel());
+        player.addProperty("saturation", p.getSaturation());
+        player.addProperty("exhaustion", p.getExhaustion());
+        player.addProperty("air", p.getRemainingAir());
+        player.addProperty("max_air", p.getMaximumAir());
+        player.addProperty("fire_ticks", p.getFireTicks());
+        player.addProperty("freeze_ticks", p.getFreezeTicks());
+        player.addProperty("arrow_count", p.getArrowsInBody());
+        player.addProperty("exp", p.getExp());
+        player.addProperty("level", p.getLevel());
+        player.addProperty("total_exp", p.getTotalExperience());
+
+        Location loc = p.getLocation();
+        JsonObject pos = new JsonObject();
+        pos.addProperty("world", loc.getWorld().getName());
+        pos.addProperty("x", loc.getX());
+        pos.addProperty("y", loc.getY());
+        pos.addProperty("z", loc.getZ());
+        pos.addProperty("yaw", loc.getYaw());
+        pos.addProperty("pitch", loc.getPitch());
+        pos.addProperty("biome", loc.getBlock().getBiome().toString());
+        pos.addProperty("light_level", loc.getBlock().getLightLevel());
+        player.add("pos", pos);
+
+        JsonObject inventory = new JsonObject();
+        inventory.add("mainhand", serializeItem(p.getInventory().getItemInMainHand()));
+        inventory.add("offhand", serializeItem(p.getInventory().getItemInOffHand()));
+
+        JsonObject armor = new JsonObject();
+        armor.add("helmet", serializeItem(p.getInventory().getHelmet()));
+        armor.add("chestplate", serializeItem(p.getInventory().getChestplate()));
+        armor.add("leggings", serializeItem(p.getInventory().getLeggings()));
+        armor.add("boots", serializeItem(p.getInventory().getBoots()));
+        inventory.add("armor", armor);
+
+        JsonArray contents = new JsonArray();
+        for (int i = 0; i < 36; i++) {
+            JsonObject slot = serializeItem(p.getInventory().getItem(i));
+            slot.addProperty("slot", i);
+            contents.add(slot);
+        }
+        inventory.add("contents", contents);
+        inventory.addProperty("held_slot", p.getInventory().getHeldItemSlot());
+        player.add("inventory", inventory);
+
+        JsonArray enderchest = new JsonArray();
+        for (int i = 0; i < p.getEnderChest().getSize(); i++) {
+            JsonObject slot = serializeItem(p.getEnderChest().getItem(i));
+            slot.addProperty("slot", i);
+            enderchest.add(slot);
+        }
+        player.add("enderchest", enderchest);
+
+        JsonArray effects = new JsonArray();
+        for (PotionEffect effect : p.getActivePotionEffects()) {
+            JsonObject e = new JsonObject();
+            e.addProperty("type", effect.getType().getKey().getKey());
+            e.addProperty("amplifier", effect.getAmplifier());
+            e.addProperty("duration_ticks", effect.getDuration());
+            e.addProperty("ambient", effect.isAmbient());
+            e.addProperty("particles", effect.hasParticles());
+            effects.add(e);
+        }
+        player.add("potion_effects", effects);
+
+        JsonObject session = new JsonObject();
+        session.addProperty("first_played", p.getFirstPlayed());
+        session.addProperty("last_played", p.getLastLogin());
+        session.addProperty("play_time_ticks", p.getStatistic(Statistic.PLAY_ONE_MINUTE));
+        session.addProperty("deaths", p.getStatistic(Statistic.DEATHS));
+        session.addProperty("player_kills", p.getStatistic(Statistic.PLAYER_KILLS));
+        session.addProperty("mob_kills", p.getStatistic(Statistic.MOB_KILLS));
+        session.addProperty("damage_dealt", p.getStatistic(Statistic.DAMAGE_DEALT));
+        session.addProperty("damage_taken", p.getStatistic(Statistic.DAMAGE_TAKEN));
+        session.addProperty("walked_cm", p.getStatistic(Statistic.WALK_ONE_CM));
+        player.add("stats", session);
+
+        if (p.getScoreboard().getEntryTeam(p.getName()) != null) {
+            player.addProperty("team", p.getScoreboard().getEntryTeam(p.getName()).getName());
+        }
+
+        return player;
     }
 
     private JsonObject serializeItem(@Nullable ItemStack item) {
