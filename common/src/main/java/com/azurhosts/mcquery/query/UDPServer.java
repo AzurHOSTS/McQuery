@@ -149,6 +149,52 @@ public class UDPServer implements Runnable {
         }
     }
 
+    private String queryPlayer(String instruction, JsonObject payload, Function<Player, JsonObject> reader) {
+        if (!payload.has("uuid")) return "{\"error\":\"missing_uuid\"}";
+
+        UUID uuid;
+        try {
+            uuid = UUID.fromString(payload.get("uuid").getAsString());
+        } catch (Exception e) {
+            return "{\"error\":\"invalid_parameters\"}";
+        }
+
+        CompletableFuture<JsonObject> future = new CompletableFuture<>();
+        JsonObject notFound = new JsonObject();
+        notFound.addProperty("error", "player_not_found");
+
+        runOnMainThread(() -> {
+            try {
+                Player p = Bukkit.getPlayer(uuid);
+                if (p == null) {
+                    future.complete(notFound);
+                    return;
+                }
+
+                runOnEntityThread(p, () -> {
+                    try {
+                        future.complete(reader.apply(p));
+                    } catch (Exception e) {
+                        LogsManager.Logger.error("[McQuery] " + instruction + " — exception: " + e.getMessage());
+                        e.printStackTrace();
+                        future.completeExceptionally(e);
+                    }
+                }, () -> future.complete(notFound));
+            } catch (Exception e) {
+                LogsManager.Logger.error("[McQuery] " + instruction + " — exception: " + e.getMessage());
+                e.printStackTrace();
+                future.completeExceptionally(e);
+            }
+        });
+
+        try {
+            return new Gson().toJson(future.get(5, TimeUnit.SECONDS));
+        } catch (Exception e) {
+            LogsManager.Logger.error("[McQuery] " + instruction + " — timeout: " + e.getMessage());
+            return "{\"error\":\"timeout\"}";
+        }
+    }
+
     private String handleInstruction(String instruction, JsonObject payload) {
         switch (instruction) {
 
@@ -210,43 +256,11 @@ public class UDPServer implements Runnable {
 
             /* Player */
             case "GET_PLAYER_DATA" -> {
-                if (!payload.has("uuid")) return "{\"error\":\"missing_uuid\"}";
-                String uuidStr = payload.get("uuid").getAsString();
+                return queryPlayer(instruction, payload, this::serializePlayerData);
+            }
 
-                CompletableFuture<JsonObject> future = new CompletableFuture<>();
-                JsonObject notFound = new JsonObject();
-                notFound.addProperty("error", "player_not_found");
-
-                runOnMainThread(() -> {
-                    try {
-                        Player p = Bukkit.getPlayer(UUID.fromString(uuidStr));
-                        if (p == null) {
-                            future.complete(notFound);
-                            return;
-                        }
-
-                        runOnEntityThread(p, () -> {
-                            try {
-                                future.complete(serializePlayerData(p));
-                            } catch (Exception e) {
-                                LogsManager.Logger.error("[McQuery] GET_PLAYER_DATA — exception: " + e.getMessage());
-                                e.printStackTrace();
-                                future.completeExceptionally(e);
-                            }
-                        }, () -> future.complete(notFound));
-                    } catch (Exception e) {
-                        LogsManager.Logger.error("[McQuery] GET_PLAYER_DATA — exception: " + e.getMessage());
-                        e.printStackTrace();
-                        future.completeExceptionally(e);
-                    }
-                });
-
-                try {
-                    return new Gson().toJson(future.get(5, TimeUnit.SECONDS));
-                } catch (Exception e) {
-                    LogsManager.Logger.error("[McQuery] GET_PLAYER_DATA — timeout: " + e.getMessage());
-                    return "{\"error\":\"timeout\"}";
-                }
+            case "GET_PLAYER_STATS" -> {
+                return queryPlayer(instruction, payload, this::serializePlayerStats);
             }
 
             /* Server Infos */
@@ -656,6 +670,7 @@ public class UDPServer implements Runnable {
         Location loc = p.getLocation();
         JsonObject pos = new JsonObject();
         pos.addProperty("world", loc.getWorld().getName());
+        pos.addProperty("world_key", loc.getWorld().getKey().toString());
         pos.addProperty("x", loc.getX());
         pos.addProperty("y", loc.getY());
         pos.addProperty("z", loc.getZ());
@@ -716,6 +731,22 @@ public class UDPServer implements Runnable {
         session.addProperty("damage_dealt", p.getStatistic(Statistic.DAMAGE_DEALT));
         session.addProperty("damage_taken", p.getStatistic(Statistic.DAMAGE_TAKEN));
         session.addProperty("walked_cm", p.getStatistic(Statistic.WALK_ONE_CM));
+        session.addProperty("sprinted_cm", p.getStatistic(Statistic.SPRINT_ONE_CM));
+        session.addProperty("crouched_cm", p.getStatistic(Statistic.CROUCH_ONE_CM));
+        session.addProperty("swum_cm", p.getStatistic(Statistic.SWIM_ONE_CM));
+        session.addProperty("flown_cm", p.getStatistic(Statistic.FLY_ONE_CM));
+        session.addProperty("elytra_cm", p.getStatistic(Statistic.AVIATE_ONE_CM));
+        session.addProperty("ridden_cm", p.getStatistic(Statistic.HORSE_ONE_CM)
+                + p.getStatistic(Statistic.PIG_ONE_CM)
+                + p.getStatistic(Statistic.STRIDER_ONE_CM)
+                + p.getStatistic(Statistic.HAPPY_GHAST_ONE_CM)
+                + p.getStatistic(Statistic.NAUTILUS_ONE_CM)
+                + p.getStatistic(Statistic.BOAT_ONE_CM)
+                + p.getStatistic(Statistic.MINECART_ONE_CM));
+        session.addProperty("jumps", p.getStatistic(Statistic.JUMP));
+        session.addProperty("total_world_time_ticks", p.getStatistic(Statistic.TOTAL_WORLD_TIME));
+        session.addProperty("time_since_rest_ticks", p.getStatistic(Statistic.TIME_SINCE_REST));
+        session.addProperty("time_since_death_ticks", p.getStatistic(Statistic.TIME_SINCE_DEATH));
         player.add("stats", session);
 
         if (p.getScoreboard().getEntryTeam(p.getName()) != null) {
@@ -723,6 +754,43 @@ public class UDPServer implements Runnable {
         }
 
         return player;
+    }
+
+    private JsonObject serializePlayerStats(Player p) {
+        JsonObject root = new JsonObject();
+        root.addProperty("type", "GET_PLAYER_STATS");
+        root.addProperty("timestamp", System.currentTimeMillis());
+        root.addProperty("name", p.getName());
+        root.addProperty("uuid", p.getUniqueId().toString());
+
+        JsonObject dropped = new JsonObject();
+        JsonObject used = new JsonObject();
+        JsonObject pickedUp = new JsonObject();
+        JsonObject mined = new JsonObject();
+
+        for (Material material : Material.values()) {
+            if (material.isLegacy() || material.isAir()) continue;
+
+            if (material.isItem()) {
+                addMaterialStatistic(dropped, p, Statistic.DROP, material);
+                addMaterialStatistic(used, p, Statistic.USE_ITEM, material);
+                addMaterialStatistic(pickedUp, p, Statistic.PICKUP, material);
+            }
+            if (material.isBlock()) {
+                addMaterialStatistic(mined, p, Statistic.MINE_BLOCK, material);
+            }
+        }
+
+        root.add("dropped", dropped);
+        root.add("used", used);
+        root.add("picked_up", pickedUp);
+        root.add("mined", mined);
+        return root;
+    }
+
+    private void addMaterialStatistic(JsonObject target, Player p, Statistic statistic, Material material) {
+        int value = p.getStatistic(statistic, material);
+        if (value > 0) target.addProperty(material.name(), value);
     }
 
     private JsonObject serializeItem(@Nullable ItemStack item) {
