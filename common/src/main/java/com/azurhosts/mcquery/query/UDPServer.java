@@ -904,7 +904,7 @@ public class UDPServer implements Runnable {
         pos.addProperty("z", loc.getZ());
         pos.addProperty("yaw", loc.getYaw());
         pos.addProperty("pitch", loc.getPitch());
-        pos.addProperty("biome", loc.getBlock().getBiome().toString());
+        pos.addProperty("biome", loc.getBlock().getBiome().getKey().toString());
         pos.addProperty("light_level", loc.getBlock().getLightLevel());
         player.add("pos", pos);
 
