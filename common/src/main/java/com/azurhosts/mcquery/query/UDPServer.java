@@ -7,6 +7,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.*;
 import org.bukkit.attribute.Attribute;
@@ -16,6 +17,7 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.potion.PotionEffect;
+import org.bukkit.potion.PotionEffectType;
 import org.bukkit.scoreboard.Team;
 
 import javax.annotation.Nullable;
@@ -26,6 +28,7 @@ import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -48,6 +51,8 @@ import java.util.zip.GZIPOutputStream;
 public class UDPServer implements Runnable {
 
     private static final int MAX_SLOT_INDEX = 40;
+    private static final int MAX_AMPLIFIER = 255;
+    private static final double MAX_COORDINATE = 30_000_000;
 
     private final DatagramSocket socket;
     private volatile boolean running = true;
@@ -410,7 +415,7 @@ public class UDPServer implements Runnable {
                 response.addProperty("item", material.name());
                 response.addProperty("amount", amount);
                 response.addProperty("override_item", overrideItem);
-                return inventoryResponse(result, response);
+                return actionResponse(result, response);
             }
 
             case "CLEAR_INVENTORY_SLOT" -> {
@@ -434,7 +439,7 @@ public class UDPServer implements Runnable {
                 JsonObject response = new JsonObject();
                 response.addProperty("player", playerName);
                 response.addProperty("slot", slotIndex);
-                return inventoryResponse(result, response);
+                return actionResponse(result, response);
             }
 
             case "ADD_INVENTORY_ITEM" -> {
@@ -484,7 +489,7 @@ public class UDPServer implements Runnable {
                 response.addProperty("player", playerName);
                 response.addProperty("item", material.name());
                 response.addProperty("amount", amount);
-                return inventoryResponse(result, response);
+                return actionResponse(result, response);
             }
 
             case "REMOVE_INVENTORY_ITEM" -> {
@@ -545,7 +550,194 @@ public class UDPServer implements Runnable {
                 response.addProperty("item", material.name());
                 response.addProperty("amount", amount);
                 response.addProperty("include_custom_items", includeCustom);
-                return inventoryResponse(result, response);
+                return actionResponse(result, response);
+            }
+
+            case "CLEAR_INVENTORY" -> {
+                if (!payload.has("player")) return "{\"error\":\"missing_parameters\"}";
+
+                String playerName = readString(payload, "player");
+                if (playerName == null) return "{\"error\":\"invalid_parameters\"}";
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    player.getInventory().clear();
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                return actionResponse(result, response);
+            }
+
+            /* Actions */
+            case "SEND_MESSAGE" -> {
+                if (!payload.has("player") || !payload.has("message")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                String message = readString(payload, "message");
+                if (playerName == null || message == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+                if (message.isBlank()) return "{\"error\":\"invalid_message\"}";
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    player.sendMessage(Component.text(message));
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("message", message);
+                return actionResponse(result, response);
+            }
+
+            case "TELEPORT_PLAYER" -> {
+                if (!payload.has("player") || !payload.has("x") || !payload.has("y") || !payload.has("z")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                Double x = readDouble(payload, "x");
+                Double y = readDouble(payload, "y");
+                Double z = readDouble(payload, "z");
+                String worldName = readString(payload, "world");
+                Double yaw = readDouble(payload, "yaw");
+                Double pitch = readDouble(payload, "pitch");
+                if (playerName == null || x == null || y == null || z == null
+                        || (payload.has("world") && worldName == null)
+                        || (payload.has("yaw") && yaw == null)
+                        || (payload.has("pitch") && pitch == null)) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+                if (Math.abs(x) > MAX_COORDINATE || Math.abs(y) > MAX_COORDINATE || Math.abs(z) > MAX_COORDINATE) {
+                    return "{\"error\":\"invalid_location\"}";
+                }
+
+                String result = runOnPlayerAsync(instruction, playerName, player -> {
+                    if (player.isDead()) return CompletableFuture.completedFuture("player_dead");
+
+                    Location current = player.getLocation();
+                    World world = worldName == null ? current.getWorld() : findWorld(worldName);
+                    if (world == null) return CompletableFuture.completedFuture("world_not_found");
+
+                    Location target = new Location(world, x, y, z,
+                            yaw == null ? current.getYaw() : yaw.floatValue(),
+                            pitch == null ? current.getPitch() : pitch.floatValue());
+                    return player.teleportAsync(target)
+                            .thenApply(success -> success ? "ok" : "teleport_failed");
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("x", x);
+                response.addProperty("y", y);
+                response.addProperty("z", z);
+                if (worldName != null) response.addProperty("world", worldName);
+                return actionResponse(result, response);
+            }
+
+            case "SET_GAMEMODE" -> {
+                if (!payload.has("player") || !payload.has("gamemode")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                String gameModeName = readString(payload, "gamemode");
+                if (playerName == null || gameModeName == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+
+                GameMode gameMode = Arrays.stream(GameMode.values())
+                        .filter(mode -> mode.name().equalsIgnoreCase(gameModeName))
+                        .findFirst()
+                        .orElse(null);
+                if (gameMode == null) return "{\"error\":\"invalid_gamemode\"}";
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    player.setGameMode(gameMode);
+                    return player.getGameMode() == gameMode ? "ok" : "gamemode_not_changed";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("gamemode", gameMode.name());
+                return actionResponse(result, response);
+            }
+
+            case "KILL_PLAYER" -> {
+                if (!payload.has("player")) return "{\"error\":\"missing_parameters\"}";
+
+                String playerName = readString(payload, "player");
+                if (playerName == null) return "{\"error\":\"invalid_parameters\"}";
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    if (player.isDead()) return "player_dead";
+
+                    player.setHealth(0);
+                    return player.isDead() ? "ok" : "kill_failed";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                return actionResponse(result, response);
+            }
+
+            /* Effects */
+            case "ADD_EFFECT" -> {
+                if (!payload.has("player") || !payload.has("effect") || !payload.has("duration_ticks")) {
+                    return "{\"error\":\"missing_parameters\"}";
+                }
+
+                String playerName = readString(payload, "player");
+                String effectName = readString(payload, "effect");
+                Integer duration = readInt(payload, "duration_ticks");
+                Integer amplifier = payload.has("amplifier") ? readInt(payload, "amplifier") : Integer.valueOf(0);
+                Boolean particles = readBoolean(payload, "particles", true);
+                if (playerName == null || effectName == null || duration == null
+                        || amplifier == null || particles == null) {
+                    return "{\"error\":\"invalid_parameters\"}";
+                }
+
+                NamespacedKey effectKey = NamespacedKey.fromString(effectName.toLowerCase(Locale.ROOT));
+                PotionEffectType effectType = effectKey == null ? null : Registry.EFFECT.get(effectKey);
+                if (effectType == null) return "{\"error\":\"invalid_effect\"}";
+                if (duration < 1 && duration != PotionEffect.INFINITE_DURATION) {
+                    return "{\"error\":\"invalid_duration\"}";
+                }
+                if (amplifier < 0 || amplifier > MAX_AMPLIFIER) return "{\"error\":\"invalid_amplifier\"}";
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    if (player.isDead()) return "player_dead";
+
+                    PotionEffect effect = new PotionEffect(effectType, duration, amplifier, false, particles);
+                    return player.addPotionEffect(effect) ? "ok" : "effect_not_applied";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                response.addProperty("effect", effectType.getKey().getKey());
+                response.addProperty("duration_ticks", duration);
+                response.addProperty("amplifier", amplifier);
+                response.addProperty("particles", particles);
+                return actionResponse(result, response);
+            }
+
+            case "CLEAR_EFFECTS" -> {
+                if (!payload.has("player")) return "{\"error\":\"missing_parameters\"}";
+
+                String playerName = readString(payload, "player");
+                if (playerName == null) return "{\"error\":\"invalid_parameters\"}";
+
+                String result = runOnPlayer(instruction, playerName, player -> {
+                    player.clearActivePotionEffects();
+                    return "ok";
+                });
+
+                JsonObject response = new JsonObject();
+                response.addProperty("player", playerName);
+                return actionResponse(result, response);
             }
 
             default -> {
@@ -555,6 +747,12 @@ public class UDPServer implements Runnable {
     }
 
     private String runOnPlayer(String instruction, String playerName, Function<Player, String> action) {
+        return runOnPlayerAsync(instruction, playerName,
+                player -> CompletableFuture.completedFuture(action.apply(player)));
+    }
+
+    private String runOnPlayerAsync(String instruction, String playerName,
+                                    Function<Player, CompletableFuture<String>> action) {
         CompletableFuture<String> future = new CompletableFuture<>();
         AtomicBoolean claimed = new AtomicBoolean();
 
@@ -568,7 +766,14 @@ public class UDPServer implements Runnable {
             Runnable task = () -> {
                 if (!claimed.compareAndSet(false, true)) return;
                 try {
-                    future.complete(action.apply(player));
+                    action.apply(player).whenComplete((result, error) -> {
+                        if (error == null) {
+                            future.complete(result);
+                        } else {
+                            LogsManager.Logger.error("[McQuery] " + instruction + " exception: " + error.getMessage());
+                            future.complete("error");
+                        }
+                    });
                 } catch (Exception e) {
                     LogsManager.Logger.error("[McQuery] " + instruction + " exception: " + e.getMessage());
                     future.complete("error");
@@ -588,13 +793,16 @@ public class UDPServer implements Runnable {
                 }
                 return future.get(3, TimeUnit.SECONDS);
             }
+        } catch (TimeoutException e) {
+            LogsManager.Logger.error("[McQuery] " + instruction + " toujours en cours");
+            return "in_progress";
         } catch (Exception e) {
             LogsManager.Logger.error("[McQuery] " + instruction + " erreur: " + e.getMessage());
             return "error";
         }
     }
 
-    private String inventoryResponse(String result, JsonObject response) {
+    private String actionResponse(String result, JsonObject response) {
         if (result.equals("timeout")) return "{\"error\":\"timeout\"}";
         response.addProperty("success", result.equals("ok"));
         if (!result.equals("ok")) response.addProperty("error", result);
@@ -617,6 +825,26 @@ public class UDPServer implements Runnable {
         } catch (NumberFormatException | ArithmeticException e) {
             return null;
         }
+    }
+
+    @Nullable
+    private Double readDouble(JsonObject payload, String key) {
+        JsonElement element = payload.get(key);
+        if (element == null || !element.isJsonPrimitive()) return null;
+        try {
+            double value = new BigDecimal(element.getAsString()).doubleValue();
+            return Double.isFinite(value) ? value : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    @Nullable
+    private World findWorld(String name) {
+        World world = Bukkit.getWorld(name);
+        if (world != null) return world;
+        NamespacedKey key = NamespacedKey.fromString(name);
+        return key == null ? null : Bukkit.getWorld(key);
     }
 
     @Nullable
